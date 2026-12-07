@@ -38,11 +38,10 @@ constexpr s32 WorkerWait_FirstSession = 2;
 // The control thread
 //-----------------------------------------------------------------------------
 
-bool isCreateSession(const ounce::CmifRequest& request) {
-    // Accept HEN's CreateSession even when it carries the optional FS
-    // process handle. Older/newer HEN builds differ only in that handle.
+bool isControlCommand(const ounce::CmifRequest& request, u32 command) {
     return request.valid && request.hipc.meta.type == CmifCommandType_Request &&
-        request.command_id == HEN_PLUGIN_CONTROL_CREATE_SESSION;
+        request.command_id == command &&
+        (command == HEN_PLUGIN_CONTROL_CREATE_SESSION || ounce::hasOnlyInlineData(request));
 }
 
 /// Creates a session pair in a free slot of the table, wakes the worker and
@@ -63,7 +62,7 @@ Result createClientSession(PluginService* service, Handle* out_client) {
     return rc;
 }
 
-/// Serves a request on the control session: CreateSession.
+/// Serves a request on the control session: CreateSession or RequestExit.
 Result serveControlRequest(PluginService* service) {
     void* message = armGetTls();
     const ounce::CmifRequest request = ounce::parseRequest(message);
@@ -71,7 +70,7 @@ Result serveControlRequest(PluginService* service) {
 
     Result rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
     bool retained_fs = false;
-    if (isCreateSession(request)) {
+    if (isControlCommand(request, HEN_PLUGIN_CONTROL_CREATE_SESSION)) {
         rc = 0;
         if (request.hipc.meta.num_copy_handles == 1) {
             const Handle incoming = request.hipc.data.copy_handles[0];
@@ -82,12 +81,15 @@ Result serveControlRequest(PluginService* service) {
         }
         if (R_SUCCEEDED(rc))
             rc = createClientSession(service, &client);
+    } else if (isControlCommand(request, HEN_PLUGIN_CONTROL_REQUEST_EXIT) &&
+               __atomic_load_n(&service->handles_exit, __ATOMIC_ACQUIRE)) {
+        rc = svcSignalEvent(service->exit_write);
     }
     if (!retained_fs)
         ounce::closeRequestHandles(request);
 
     if (R_SUCCEEDED(rc))
-        ounce::writeReply(message, 0, nullptr, 0, &client, 1);
+        ounce::writeReply(message, 0, nullptr, 0, &client, client != INVALID_HANDLE ? 1 : 0);
     else
         ounce::writeReply(message, rc, nullptr, 0);
 
@@ -170,25 +172,54 @@ void closeAllClientSessions(PluginService* service) {
     mutexUnlock(&service->sessions_lock);
 }
 
-bool isPluginCommand(const ounce::CmifRequest& request) {
+bool isPluginCommand(const ounce::CmifRequest& request, bool allow_buffers) {
     const u32 type = request.hipc.meta.type;
-    return request.valid && ounce::hasOnlyInlineData(request) &&
-        (type == CmifCommandType_Request || type == CmifCommandType_RequestWithContext);
+    if (!request.valid ||
+        (type != CmifCommandType_Request && type != CmifCommandType_RequestWithContext))
+        return false;
+    if (!allow_buffers)
+        return ounce::hasOnlyInlineData(request);
+    const HipcMetadata& meta = request.hipc.meta;
+    return !meta.num_send_statics && !meta.num_recv_statics &&
+        meta.num_send_buffers <= 1 && meta.num_recv_buffers <= 1 &&
+        !meta.num_exch_buffers && !meta.num_copy_handles &&
+        !meta.num_move_handles;
 }
 
 /// Calls the plugin's handler with a copy of the request data, so that the
 /// handler may make IPC calls of its own.
 Result callHandler(PluginService* service, const ounce::CmifRequest& request,
-                   u8 output[KAIHEN_PLUGIN_MESSAGE_SIZE], size_t* output_size) {
+                   u8 output[KAIHEN_PLUGIN_MESSAGE_SIZE], size_t* output_size,
+                   Handle* out_copy_handle) {
+    *out_copy_handle = INVALID_HANDLE;
     if (request.data_size > KAIHEN_PLUGIN_MESSAGE_SIZE)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
     u8 input[KAIHEN_PLUGIN_MESSAGE_SIZE] = {};
     std::memcpy(input, request.data, request.data_size);
-    const Result rc = service->handler(request.command_id,
-                                       request.data_size ? input : nullptr,
-                                       request.data_size, output, output_size,
-                                       service->context);
+    Result rc = MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    if (service->handler_ex) {
+        PluginServiceBuffers buffers = {};
+        buffers.out_copy_handle = INVALID_HANDLE;
+        if (request.hipc.meta.num_send_buffers == 1) {
+            buffers.send_buf = hipcGetBufferAddress(&request.hipc.data.send_buffers[0]);
+            buffers.send_buf_size = hipcGetBufferSize(&request.hipc.data.send_buffers[0]);
+        }
+        if (request.hipc.meta.num_recv_buffers == 1) {
+            buffers.recv_buf = hipcGetBufferAddress(&request.hipc.data.recv_buffers[0]);
+            buffers.recv_buf_size = hipcGetBufferSize(&request.hipc.data.recv_buffers[0]);
+        }
+        rc = service->handler_ex(request.command_id,
+                                 request.data_size ? input : nullptr,
+                                 request.data_size, output, output_size,
+                                 &buffers, service->context);
+        *out_copy_handle = buffers.out_copy_handle;
+    } else if (service->handler) {
+        rc = service->handler(request.command_id,
+                              request.data_size ? input : nullptr,
+                              request.data_size, output, output_size,
+                              service->context);
+    }
     if (*output_size > KAIHEN_PLUGIN_MESSAGE_SIZE)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
     return rc;
@@ -205,14 +236,20 @@ Result serveSessionRequest(PluginService* service, Handle session) {
 
     u8 output[KAIHEN_PLUGIN_MESSAGE_SIZE] = {};
     size_t output_size = 0;
+    Handle out_copy_handle = INVALID_HANDLE;
     Result rc = MAKERESULT(Module_Libnx, LibnxError_BadInput);
-    if (isPluginCommand(request))
-        rc = callHandler(service, request, output, &output_size);
+    if (isPluginCommand(request, service->handler_ex != nullptr))
+        rc = callHandler(service, request, output, &output_size, &out_copy_handle);
     ounce::closeRequestHandles(request);
 
-    if (R_FAILED(rc))
+    if (R_FAILED(rc)) {
         output_size = 0;
-    ounce::writeReply(message, rc, output, output_size);
+        out_copy_handle = INVALID_HANDLE;
+    }
+    if (out_copy_handle != INVALID_HANDLE)
+        ounce::writeReply(message, rc, output, output_size, &out_copy_handle, 1);
+    else
+        ounce::writeReply(message, rc, output, output_size);
     return ounce::sendReply(session);
 }
 
@@ -297,18 +334,21 @@ void closeEvents(PluginService* service) {
     closeHandle(&service->wake_read);
     closeHandle(&service->stop_write);
     closeHandle(&service->stop_read);
+    closeHandle(&service->exit_write);
+    closeHandle(&service->exit_read);
 }
 
-} // namespace
-
-Result pluginServiceStart(PluginService* service, Handle control_session,
-                          PluginServiceHandler handler, void* context) {
-    if (!service || !handler || control_session == INVALID_HANDLE)
+Result startPluginServiceCommon(PluginService* service, Handle control_session,
+                                PluginServiceHandler handler,
+                                PluginServiceHandlerEx handler_ex,
+                                void* context) {
+    if (!service || (!handler && !handler_ex) || control_session == INVALID_HANDLE)
         return MAKERESULT(Module_Libnx, LibnxError_BadInput);
 
     *service = {};
     service->control_session = control_session;
     service->handler = handler;
+    service->handler_ex = handler_ex;
     service->context = context;
     mutexInit(&service->sessions_lock);
 
@@ -337,6 +377,31 @@ fail_worker:
 fail_events:
     closeEvents(service);
     return rc;
+}
+
+} // namespace
+
+Result pluginServiceStart(PluginService* service, Handle control_session,
+                          PluginServiceHandler handler, void* context) {
+    return startPluginServiceCommon(service, control_session, handler, nullptr, context);
+}
+
+Result pluginServiceStartEx(PluginService* service, Handle control_session,
+                            PluginServiceHandlerEx handler_ex, void* context) {
+    return startPluginServiceCommon(service, control_session, nullptr, handler_ex, context);
+}
+
+Result pluginServiceAcceptExit(PluginService* service, Handle* out_event) {
+    if (!service || !service->started || !out_event)
+        return MAKERESULT(Module_Libnx, LibnxError_NotInitialized);
+    if (service->exit_read == INVALID_HANDLE) {
+        const Result rc = svcCreateEvent(&service->exit_write, &service->exit_read);
+        if (R_FAILED(rc))
+            return rc;
+    }
+    *out_event = service->exit_read;
+    __atomic_store_n(&service->handles_exit, true, __ATOMIC_RELEASE);
+    return 0;
 }
 
 Result pluginServiceStop(PluginService* service) {
