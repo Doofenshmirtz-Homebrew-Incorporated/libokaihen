@@ -47,6 +47,19 @@ with `kaihenOpenHomebrewSession` and calls `henGetFilesystemProcess`.
 Startup gives HEN the handle after the plugins are ready, so the plugin asks
 again after NotInitialized, from a thread of its own or between requests.
 
+## Running on all cores
+
+A plugin runs on one core. With `"multicore": true` in
+`/kaihen/plugins/<name>/toolbox.json`, HEN starts it as the `bsdsocket`
+program (`0400000000000012`) instead, on cores 0 to 7. That program cannot
+register `mig:usr`, so the runtime takes its handles from a broker that
+LayeredFS hooks into FS. HEN installs the hook only when a plugin asks for it
+as HEN starts: reload HEN after adding the first one. Without the hook, or
+with a plugin built before this runtime, the plugin runs on one core.
+
+The main thread's stack is then 8 KiB. A plugin that needs more calls
+`pluginRunWithStack` from `main`.
+
 ## Starting, stopping and restarting
 
 Homebrew does this with `henRunPluginAction`, and follows the action with
